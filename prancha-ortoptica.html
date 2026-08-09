@@ -72,7 +72,8 @@
   .cell.sel{outline:3px solid var(--accent);outline-offset:-3px}
   .cell.swapping{outline:3px dashed var(--accent);outline-offset:-3px}
   #board.placing .cell{box-shadow:0 0 0 2px var(--accent-soft) inset}
-  .frontal{width:228px;flex:none}
+  .faces{display:flex;flex-wrap:wrap;gap:12px}
+  .face{width:200px;flex:none}
   .grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
   .legendRow{display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin-top:12px}
   .legend{font-size:12.5px;color:var(--muted);margin:0;flex:1;min-width:260px}
@@ -106,6 +107,7 @@
   .editor{flex:1;min-width:300px;border:1px solid var(--line);border-radius:var(--r);background:var(--card);padding:14px 16px}
   .editorEmpty{flex:1;min-width:300px;border:1.5px dashed var(--line2);border-radius:var(--r);
     padding:24px 16px;color:var(--muted);font-size:13.5px;align-self:stretch;display:grid;place-items:center;text-align:center}
+  .editorEmpty[hidden]{display:none}   /* o display:grid acima venceria o [hidden] */
   .edHead{display:flex;align-items:center;gap:10px;margin-bottom:10px}
   .edHead strong{font-size:14px}
   .edHead button{margin-left:auto;padding:4px 10px;font-size:12.5px}
@@ -152,9 +154,19 @@
 
   <section id="board">
     <div class="topRow">
-      <div class="cell frontal empty" data-slot="frontal">
-        <canvas width="360" height="480"></canvas>
-        <span class="lbl">Frontal (PPO)</span>
+      <div class="faces">
+        <div class="cell face empty" data-slot="frontal">
+          <canvas width="360" height="480"></canvas>
+          <span class="lbl">Frontal (PPO)</span>
+        </div>
+        <div class="cell face empty" data-slot="incD" title="Cabeça inclinada ao ombro direito (Bielschowsky)">
+          <canvas width="360" height="480"></canvas>
+          <span class="lbl">Inclinação D</span>
+        </div>
+        <div class="cell face empty" data-slot="incE" title="Cabeça inclinada ao ombro esquerdo (Bielschowsky)">
+          <canvas width="360" height="480"></canvas>
+          <span class="lbl">Inclinação E</span>
+        </div>
       </div>
       <div id="editor" class="editor" hidden>
         <div class="edHead"><strong id="edTitle"></strong><button id="edClose">Fechar</button></div>
@@ -210,9 +222,9 @@
   <ol>
     <li>Importe as fotos da sessão (botão ou arrastando para a galeria).</li>
     <li>O app detecta os olhos e recorta cada foto numa faixa alinhada e em escala uniforme (referência: distância entre os cantos externos das pálpebras).</li>
-    <li>Clique em "Rascunho automático": o app estima a direção do olhar de cada foto, propõe a montagem das 9 posições e reserva a foto mais aberta para a frontal. É sempre uma sugestão — em paresias os olhos não se movem juntos, então confira cada célula.</li>
+    <li>Clique em "Rascunho automático": o app estima a direção do olhar de cada foto, propõe a montagem das 9 posições, reserva a foto mais aberta para a frontal e as fotos com a cabeça claramente inclinada para as duas células de inclinação (Bielschowsky). É sempre uma sugestão — em paresias os olhos não se movem juntos, então confira cada célula.</li>
     <li>Ajuste: clique numa foto e depois na célula (ou arraste) para trocar; arraste uma célula sobre outra para permutá-las; "Inverter E↔D" troca as colunas se a sua convenção for pela direção do olhar do paciente.</li>
-    <li>Clique numa célula preenchida para ajuste fino de zoom, posição e rotação. Ao final, exporte a prancha em PNG.</li>
+    <li>Clique numa célula preenchida para ajuste fino de zoom, posição e rotação. As três células de rosto completo (frontal e as duas inclinações) mostram a foto inteira; nas de inclinação a imagem não é nivelada, para preservar a inclinação real da cabeça. Ao final, exporte a prancha em PNG.</li>
     <li>O rascunho também estima medidas na foto em posição primária (fenda palpebral e DMR-1 de cada olho, assimetria vertical e uma estimativa horizontal). São estimativas fotográficas de triagem — todas editáveis, para servir de ponto de partida ao laudo, nunca substituindo o cover test.</li>
   </ol>
   Tudo é processado neste navegador: nenhuma imagem é enviada a servidores e nada fica salvo ao fechar a página. A exportação em PNG não carrega metadados (EXIF/GPS) das fotos originais. Na primeira utilização é preciso internet apenas para baixar o modelo de detecção; se ele não carregar, o app continua funcionando em modo manual.
@@ -225,9 +237,19 @@ const FULL = {AE:"alto · esquerda",AC:"alto · centro",AD:"alto · direita",
   E:"esquerda",C:"posição primária",D:"direita",
   BE:"baixo · esquerda",BC:"baixo · centro",BD:"baixo · direita"};
 
+// Células de rosto completo: posição primária + as duas inclinações de cabeça
+// (Bielschowsky). As de inclinação preservam a rotação real da cabeça.
+const FACE_SLOTS = ["frontal","incD","incE"];
+const FACE_FULL = {frontal:"Frontal (PPO)",
+  incD:"Inclinação D · cabeça ao ombro direito",
+  incE:"Inclinação E · cabeça ao ombro esquerdo"};
+const isFace = s => FACE_SLOTS.includes(s);
+const isTilt = s => s === "incD" || s === "incE";
+
 const photos = new Map();
 let nextId = 1;
-const grid = {frontal:null};
+const grid = {};
+FACE_SLOTS.forEach(s => grid[s] = null);
 SLOTS.forEach(s => grid[s] = null);
 let armed = null, selected = null, swapFrom = null;
 
@@ -397,13 +419,14 @@ async function handleFiles(list){
   }
 }
 
+const newT = () => ({zoom:1, panX:0, panY:0, rot:0});
 async function addPhoto(file){
   const cnv = await loadResized(file);
   const p = {
     id: nextId++, name: file.name, bmp: cnv, w: cnv.width, h: cnv.height,
     det: {cx:cnv.width/2, cy:cnv.height*0.42, angle:0, icd:cnv.width/3.2}, auto:false,
-    t:  {zoom:1, panX:0, panY:0, rot:0},   // recorte em faixa (células)
-    tf: {zoom:1, panX:0, panY:0, rot:0}    // recorte frontal (PPO)
+    t: newT(),                                                    // recorte em faixa (células)
+    face: Object.fromEntries(FACE_SLOTS.map(s => [s, newT()]))    // recortes de rosto completo
   };
   photos.set(p.id, p);
   addThumb(p);
@@ -429,11 +452,18 @@ async function detectFor(p){
 }
 
 /* ---------- Desenho do recorte ---------- */
-function drawCrop(ctx, p, dw, dh, frontal){
-  const t = frontal ? p.tf : p.t;
-  const baseW = frontal ? p.det.icd*4.4 : p.det.icd*2.3;
+// slot omitido (galeria) = recorte em faixa. Sem slot de rosto, nada muda.
+function transformFor(p, slot){ return isFace(slot) ? p.face[slot] : p.t; }
+function drawCrop(ctx, p, dw, dh, slot){
+  const face = isFace(slot), tilt = isTilt(slot);
+  const t = transformFor(p, slot);
+  const baseW = p.det.icd * (face ? 4.4 : 2.3);
   const s = dw/baseW * t.zoom;
-  const cy = p.det.cy + (frontal ? p.det.icd*0.95 : -p.det.icd*0.05);
+  const off = face ? p.det.icd*0.95 : -p.det.icd*0.05;
+  // Nas células de inclinação a imagem não é nivelada (a inclinação da cabeça é
+  // justamente o achado), então o deslocamento segue o eixo da própria face.
+  const ax = tilt ? p.det.cx - Math.sin(p.det.angle)*off : p.det.cx;
+  const ay = tilt ? p.det.cy + Math.cos(p.det.angle)*off : p.det.cy + off;
   ctx.fillStyle = "#fff";
   ctx.fillRect(0, 0, dw, dh);
   ctx.save();
@@ -441,8 +471,8 @@ function drawCrop(ctx, p, dw, dh, frontal){
   ctx.imageSmoothingQuality = "high";
   ctx.translate(dw/2 + t.panX*dw, dh/2 + t.panY*dw);
   ctx.scale(s, s);
-  ctx.rotate(-p.det.angle + t.rot*Math.PI/180);
-  ctx.translate(-p.det.cx, -cy);
+  ctx.rotate((tilt ? 0 : -p.det.angle) + t.rot*Math.PI/180);
+  ctx.translate(-ax, -ay);
   ctx.drawImage(p.bmp, 0, 0);
   ctx.restore();
 }
@@ -492,7 +522,7 @@ function onCellClick(slot){
     grid[slot] = armed;
     armed = null;
     updateModes();
-    setStatus(`Foto colocada em ${slot === "frontal" ? "Frontal (PPO)" : slot}.`);
+    setStatus(`Foto colocada em ${isFace(slot) ? FACE_FULL[slot] : slot}.`);
     select(slot);
     return;
   }
@@ -553,7 +583,7 @@ function activeT(){
   if(!selected || !grid[selected]) return null;
   const p = photos.get(grid[selected]);
   if(!p) return null;
-  return selected === "frontal" ? p.tf : p.t;
+  return transformFor(p, selected);
 }
 function syncSliders(t){
   edZoom.value = t.zoom; edRot.value = t.rot;
@@ -564,10 +594,10 @@ function select(slot){
   selected = slot;
   const pid = grid[slot];
   if(!pid){ editor.hidden = true; editorEmpty.hidden = false; renderAll(); return; }
-  const frontal = slot === "frontal";
-  edCanvas.width = frontal ? 390 : 660;
-  edCanvas.height = frontal ? 520 : 300;
-  edTitle.textContent = frontal ? "Frontal (PPO)" : `Célula ${slot} · ${FULL[slot]}`;
+  const face = isFace(slot);
+  edCanvas.width = face ? 390 : 660;
+  edCanvas.height = face ? 520 : 300;
+  edTitle.textContent = face ? FACE_FULL[slot] : `Célula ${slot} · ${FULL[slot]}`;
   syncSliders(activeT());
   editor.hidden = false; editorEmpty.hidden = true;
   renderAll();
@@ -634,7 +664,7 @@ function renderAll(){
     const p = photos.get(Number(th.dataset.id));
     if(!p) return;
     const cv = th.querySelector("canvas");
-    drawCrop(cv.getContext("2d"), p, cv.width, cv.height, false);
+    drawCrop(cv.getContext("2d"), p, cv.width, cv.height);
     const b = th.querySelector(".badge");
     b.textContent = p.auto ? "olhos detectados" : "manual";
     b.className = "badge " + (p.auto ? "ok" : "warn");
@@ -646,7 +676,7 @@ function renderAll(){
     const cv = el.querySelector("canvas"), ctx = cv.getContext("2d");
     if(pid && photos.has(pid)){
       el.classList.remove("empty");
-      drawCrop(ctx, photos.get(pid), cv.width, cv.height, slot === "frontal");
+      drawCrop(ctx, photos.get(pid), cv.width, cv.height, slot);
     } else {
       el.classList.add("empty");
       ctx.clearRect(0, 0, cv.width, cv.height);
@@ -656,7 +686,7 @@ function renderAll(){
   }
   if(!editor.hidden){
     const pid = selected && grid[selected];
-    if(pid && photos.has(pid)) drawCrop(edCtx, photos.get(pid), edCanvas.width, edCanvas.height, selected === "frontal");
+    if(pid && photos.has(pid)) drawCrop(edCtx, photos.get(pid), edCanvas.width, edCanvas.height, selected);
     else closeEditor();
   }
   dropHint.hidden = photos.size > 0;
@@ -668,7 +698,7 @@ function drawSlotTo(ctx, slot, x, y, w, h){
   ctx.save();
   ctx.translate(x, y);
   ctx.beginPath(); ctx.rect(0, 0, w, h); ctx.clip();
-  if(pid && photos.has(pid)) drawCrop(ctx, photos.get(pid), w, h, slot === "frontal");
+  if(pid && photos.has(pid)) drawCrop(ctx, photos.get(pid), w, h, slot);
   else { ctx.fillStyle = "#F4F4EF"; ctx.fillRect(0, 0, w, h); }
   ctx.restore();
   ctx.strokeStyle = "#D8D8D0"; ctx.lineWidth = 1;
@@ -683,12 +713,14 @@ function exportBoard(){
   const withLbl = lblToggle.checked;
   const withRep = repToggle.checked;
   const cw = 560, ch = 255, gap = 18, m = 48;
-  const fw = 450, fh = 600;
+  const fw = cw, fh = Math.round(cw*4/3);   // mesma proporção 3:4 das células de rosto
   const lblH = withLbl ? 32 : 0;
   const rowH = ch + lblH;
   const gridW = cw*3 + gap*2;
   const W = m*2 + gridW;
-  const gridY = m + fh + 36;
+  const headH = withRep ? 92 : 0;
+  const faceY = m + headH;
+  const gridY = faceY + fh + lblH + 36;
   const legendH = withLbl ? 44 : 0;
   const H = gridY + rowH*3 + gap*2 + legendH + m;
 
@@ -697,18 +729,28 @@ function exportBoard(){
   const ctx = c.getContext("2d");
   ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, W, H);
 
-  drawSlotTo(ctx, "frontal", m, m, fw, fh);
   if(withRep){
     ctx.fillStyle = "#22241F";
     ctx.font = "500 30px system-ui, sans-serif";
     ctx.textAlign = "left";
-    ctx.fillText("Prancha ortóptica — 9 posições do olhar", m + fw + 28, m + 40);
+    ctx.fillText("Prancha ortóptica — 9 posições do olhar", m, m + 34);
     ctx.fillStyle = "#6C7066";
     ctx.font = "400 22px system-ui, sans-serif";
     const d = new Date();
     const ds = `${String(d.getDate()).padStart(2,"0")}/${String(d.getMonth()+1).padStart(2,"0")}/${d.getFullYear()}`;
-    ctx.fillText(ds, m + fw + 28, m + 76);
+    ctx.fillText(ds, m, m + 70);
   }
+
+  FACE_SLOTS.forEach((s, i) => {
+    const x = m + i*(cw + gap);
+    drawSlotTo(ctx, s, x, faceY, fw, fh);
+    if(withLbl){
+      ctx.fillStyle = "#5F5E5A";
+      ctx.font = "500 21px system-ui, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(FACE_FULL[s].replace(" · ", " — "), x + fw/2, faceY + fh + 24);
+    }
+  });
 
   SLOTS.forEach((s, i) => {
     const col = i % 3, row = Math.floor(i/3);
@@ -763,8 +805,17 @@ async function draftAssign(){
     return;
   }
 
-  // Frontal (PPO): a foto claramente mais aberta (rosto menor no quadro)
+  // Inclinações (Bielschowsky): a linha intercantal sai claramente da horizontal.
+  // angle < 0 ⇒ cabeça inclinada ao ombro direito do paciente (na imagem).
   let pool = [...all];
+  const TILT_MIN = 10*Math.PI/180;   // acima do ruído de cabeça/câmera nas fotos de versão
+  const pickTilt = sign => pool
+    .filter(p => Math.abs(p.det.angle) >= TILT_MIN && Math.sign(p.det.angle) === sign)
+    .sort((a,b) => Math.abs(b.det.angle) - Math.abs(a.det.angle))[0] || null;
+  const incD = pickTilt(-1), incE = pickTilt(1);
+  pool = pool.filter(p => p !== incD && p !== incE);
+
+  // Frontal (PPO): a foto claramente mais aberta (rosto menor no quadro)
   let frontal = null;
   if(pool.length > 1){
     const fracs = pool.map(p => p.faceFrac).sort((a,b) => a-b);
@@ -803,21 +854,27 @@ async function draftAssign(){
 
   SLOTS.forEach(s => { grid[s] = assign[s] ?? null; });
   grid.frontal = frontal ? frontal.id : null;
+  grid.incD = incD ? incD.id : null;
+  grid.incE = incE ? incE.id : null;
   selected = null; armed = null; swapFrom = null;
   editor.hidden = true; editorEmpty.hidden = false;
   updateModes(); renderAll();
 
   let mMsg = "";
   if(computeReport()){ fillReportUI(); $("measures").hidden = false; mMsg = " Medidas estimadas no painel abaixo (editáveis)."; }
-  setStatus(`Rascunho montado: ${usedS.size} de 9 células${frontal ? " + frontal" : ""}. É uma sugestão — confira cada posição.${mMsg}`, {sticky:true});
+  const extras = [];
+  if(frontal) extras.push("frontal");
+  const nInc = (incD ? 1 : 0) + (incE ? 1 : 0);
+  if(nInc) extras.push(nInc === 1 ? "1 inclinação" : "2 inclinações");
+  setStatus(`Rascunho montado: ${usedS.size} de 9 células${extras.length ? " + " + extras.join(" e ") : ""}. É uma sugestão — confira cada posição.${mMsg}`, {sticky:true});
 }
 
 function invertColumns(){
-  [["AE","AD"],["E","D"],["BE","BD"]].forEach(([a,b]) => {
+  [["AE","AD"],["E","D"],["BE","BD"],["incD","incE"]].forEach(([a,b]) => {
     const t = grid[a]; grid[a] = grid[b]; grid[b] = t;
   });
   renderAll();
-  setStatus("Colunas E e D invertidas.");
+  setStatus("Colunas E e D (e as inclinações) invertidas.");
 }
 
 /* ---------- Medidas do relatório (editáveis) ---------- */
