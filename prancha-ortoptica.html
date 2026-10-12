@@ -138,11 +138,13 @@
   </div>
   <div class="actions">
     <span id="detStatus" class="chip">Carregando detecção de olhos…</span>
+    <span id="saveChip" class="chip" hidden title="A prancha em andamento fica guardada só neste navegador"></span>
     <label class="toggle"><input type="checkbox" id="repToggle"> Cabeçalho/relatório</label>
     <label class="toggle"><input type="checkbox" id="lblToggle"> Rótulos nas fotos</label>
     <button id="btnImport" class="primary">Importar fotos</button>
     <button id="btnDraft">Rascunho automático</button>
     <button id="btnExport">Exportar prancha (PNG)</button>
+    <button id="btnNew" class="danger" title="Apaga a montagem atual e as fotos salvas neste dispositivo">Nova prancha</button>
     <input type="file" id="fileInput" accept="image/*" multiple hidden>
   </div>
 </header>
@@ -232,7 +234,7 @@
     <li>Clique numa célula preenchida para ajuste fino de zoom, posição e rotação. As três células de rosto completo (frontal e as duas inclinações) mostram a foto inteira; nas de inclinação a imagem não é nivelada, para preservar a inclinação real da cabeça. Ao final, exporte a prancha em PNG.</li>
     <li>O rascunho também estima medidas na foto em posição primária (fenda palpebral e DMR-1 de cada olho, assimetria vertical e uma estimativa horizontal). São estimativas fotográficas de triagem — todas editáveis, para servir de ponto de partida ao laudo, nunca substituindo o cover test.</li>
   </ol>
-  Tudo é processado neste navegador: nenhuma imagem é enviada a servidores e nada fica salvo ao fechar a página. A exportação em PNG não carrega metadados (EXIF/GPS) das fotos originais. Na primeira utilização é preciso internet apenas para baixar o modelo de detecção; se ele não carregar, o app continua funcionando em modo manual.
+  Tudo é processado neste navegador: nenhuma imagem é enviada a servidores. A prancha em andamento (fotos, montagem, ajustes e medidas) é salva automaticamente só neste navegador, para não se perder ao sair da página; ela continua aqui até você clicar em "Nova prancha", que apaga tudo deste dispositivo — faça isso ao terminar cada paciente, sobretudo em aparelho compartilhado. A exportação em PNG não carrega metadados (EXIF/GPS) das fotos originais. Na primeira utilização é preciso internet apenas para baixar o modelo de detecção; se ele não carregar, o app continua funcionando em modo manual.
 </details>
 
 <script type="module">
@@ -403,7 +405,8 @@ async function maybeConvertHeic(file){
 
 async function handleFiles(list){
   const isImg = f => f.type.startsWith("image/") || /\.(jpe?g|png|webp|heic|heif|gif|bmp|tiff?)$/i.test(f.name);
-  const files = [...list].filter(isImg);
+  const files = [...list].filter(isImg);   // copia antes do await: o input é zerado logo após
+  await restorePromise;   // não mistura importação nova com a restauração em curso
   if(!files.length){ setStatus("Nenhuma imagem reconhecida.", {warn:true}); return; }
   files.sort((a,b) => a.lastModified - b.lastModified);
   setStatus(`Importando ${files.length} foto(s)…`, {sticky:true});
@@ -435,6 +438,7 @@ async function addPhoto(file){
   };
   photos.set(p.id, p);
   addThumb(p);
+  saveBlob(p);
   detJobs.push(detectFor(p));
 }
 
@@ -695,6 +699,7 @@ function renderAll(){
     else closeEditor();
   }
   dropHint.hidden = photos.size > 0;
+  scheduleSave();
 }
 
 /* ---------- Exportação ---------- */
@@ -885,7 +890,7 @@ function invertColumns(){
 /* ---------- Medidas do relatório (editáveis) ---------- */
 const report = {fisR:"",fisL:"",mrdR:"",mrdL:"",vDir:"",vPd:"",hDir:"",hPd:"",obs:""};
 const RIDS = ["fisR","fisL","mrdR","mrdL","vDir","vPd","hDir","hPd","obs"];
-RIDS.forEach(k => $("r_"+k).addEventListener("input", e => { report[k] = e.target.value; }));
+RIDS.forEach(k => $("r_"+k).addEventListener("input", e => { report[k] = e.target.value; scheduleSave(); }));
 function fillReportUI(){ RIDS.forEach(k => { $("r_"+k).value = report[k]; }); fillDevUI(); }
 
 // Mapa de desvios por posição (texto editável por célula)
@@ -898,7 +903,7 @@ SLOTS.forEach(s => {
   d.dataset.slot = s;
   d.innerHTML = `<span class="dl">${ARROWS[s]} <b>${s}</b></span><input type="text" id="rc_${s}" placeholder="—">`;
   devGridEl.appendChild(d);
-  d.querySelector("input").addEventListener("input", e => { devCells[s] = e.target.value; });
+  d.querySelector("input").addEventListener("input", e => { devCells[s] = e.target.value; scheduleSave(); });
 });
 function fillDevUI(){
   SLOTS.forEach(s => {
@@ -967,7 +972,178 @@ $("mRecalc").addEventListener("click", () => {
   else setStatus("Sem foto em posição primária com olhos detectados para medir.", {warn:true});
 });
 
+/* ---------- Salvamento automático (IndexedDB, só neste navegador) ---------- */
+// "blobs": a foto já reduzida (JPEG) por id · "state": a montagem inteira, numa chave.
+// A detecção/medidas ficam salvas junto, então a restauração não depende do modelo.
+const DB_NAME = "prancha-ortoptica", DB_VER = 1;
+let dbPromise = null;
+function openDB(){
+  if(!dbPromise){
+    dbPromise = new Promise((res, rej) => {
+      if(!("indexedDB" in window)) return rej(new Error("IndexedDB indisponível"));
+      const rq = indexedDB.open(DB_NAME, DB_VER);
+      rq.onupgradeneeded = () => {
+        const db = rq.result;
+        if(!db.objectStoreNames.contains("blobs")) db.createObjectStore("blobs");
+        if(!db.objectStoreNames.contains("state")) db.createObjectStore("state");
+      };
+      rq.onsuccess = () => res(rq.result);
+      rq.onerror = () => rej(rq.error);
+    }).catch(e => { console.warn("Salvamento automático indisponível:", e); return null; });
+  }
+  return dbPromise;
+}
+async function idb(stores, fn, mode="readonly"){
+  const db = await openDB();
+  if(!db) throw new Error("sem banco local");
+  return new Promise((res, rej) => {
+    const tx = db.transaction(stores, mode);
+    const rq = fn(tx);
+    tx.oncomplete = () => res(rq ? rq.result : undefined);
+    tx.onerror = tx.onabort = () => rej(tx.error);
+  });
+}
+
+const saveChip = $("saveChip");
+let saveReady = false, saveTimer = null, saveWarned = false, persistAsked = false;
+let restorePromise = Promise.resolve();
+const pendingBlobs = new Set();
+
+function warnSave(e){
+  console.warn("Falha ao salvar:", e);
+  saveChip.hidden = false;
+  saveChip.className = "chip warn";
+  saveChip.textContent = "Não foi possível salvar";
+  if(!saveWarned){
+    saveWarned = true;
+    const quota = e && e.name === "QuotaExceededError";
+    setStatus(quota
+      ? "Sem espaço para salvar a prancha neste navegador — exporte o PNG antes de sair da página."
+      : "O salvamento automático falhou neste navegador (modo privado?) — exporte o PNG antes de sair.",
+      {warn:true, sticky:true});
+  }
+}
+
+function saveBlob(p){
+  if(!saveReady) return;
+  const job = (async () => {
+    const blob = await new Promise(r => p.bmp.toBlob(r, "image/jpeg", 0.92));
+    if(!blob) throw new Error("falha ao codificar a foto");
+    await idb("blobs", tx => tx.objectStore("blobs").put(blob, p.id), "readwrite");
+  })().catch(warnSave).finally(() => pendingBlobs.delete(job));
+  pendingBlobs.add(job);
+}
+
+function snapshot(){
+  return {
+    v:1, savedAt:Date.now(), nextId,
+    photos:[...photos.values()].map(p => ({
+      id:p.id, name:p.name, det:p.det, gaze:p.gaze || null, met:p.met || null,
+      faceFrac:p.faceFrac ?? null, auto:p.auto, t:p.t, face:p.face })),
+    grid:{...grid}, report:{...report}, devCells:{...devCells},
+    measuresOpen:!$("measures").hidden, lbl:lblToggle.checked, rep:repToggle.checked
+  };
+}
+
+function scheduleSave(){
+  if(!saveReady) return;
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(saveNow, 400);
+}
+async function saveNow(){
+  clearTimeout(saveTimer); saveTimer = null;
+  if(!saveReady) return;
+  try{
+    await Promise.all([...pendingBlobs]);
+    if(!saveReady) return;   // "Nova prancha" no meio do caminho
+    await idb("state", tx => tx.objectStore("state").put(snapshot(), "current"), "readwrite");
+    if(photos.size){
+      const d = new Date();
+      saveChip.hidden = false;
+      saveChip.className = "chip ok";
+      saveChip.textContent = `Salvo ${String(d.getHours()).padStart(2,"0")}:${String(d.getMinutes()).padStart(2,"0")}`;
+      if(!persistAsked){ persistAsked = true; navigator.storage?.persist?.().catch(() => {}); }
+    } else saveChip.hidden = true;
+  }catch(e){ warnSave(e); }
+}
+// Ao sair/trocar de aba, grava o que estiver pendente sem esperar o debounce.
+document.addEventListener("visibilitychange", () => { if(document.hidden && saveTimer) saveNow(); });
+window.addEventListener("pagehide", () => { if(saveTimer) saveNow(); });
+
+async function blobToCanvas(blob){
+  const url = URL.createObjectURL(blob);
+  try{
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const c = document.createElement("canvas");
+    c.width = img.naturalWidth; c.height = img.naturalHeight;
+    c.getContext("2d").drawImage(img, 0, 0);
+    return c;
+  } finally { URL.revokeObjectURL(url); }
+}
+
+async function restore(){
+  try{
+    const st = await idb("state", tx => tx.objectStore("state").get("current"));
+    const keys = await idb("blobs", tx => tx.objectStore("blobs").getAllKeys());
+    const wanted = new Set((st && st.v === 1 ? st.photos : []).map(m => m.id));
+    // Remove fotos órfãs (ex.: gravação interrompida por um "Nova prancha")
+    const orphans = (keys || []).filter(k => !wanted.has(k));
+    if(orphans.length) await idb("blobs", tx => { const s = tx.objectStore("blobs"); orphans.forEach(k => s.delete(k)); }, "readwrite");
+    if(!st || st.v !== 1 || !st.photos?.length) return;
+
+    setStatus("Restaurando a prancha salva…", {sticky:true});
+    let n = 0;
+    for(const m of st.photos){
+      try{
+        const blob = await idb("blobs", tx => tx.objectStore("blobs").get(m.id));
+        if(!blob) continue;
+        const bmp = await blobToCanvas(blob);
+        const p = {...m, bmp, w:bmp.width, h:bmp.height};
+        photos.set(p.id, p);
+        addThumb(p);
+        n++;
+      }catch(e){ console.warn("Não consegui restaurar", m.name, e); }
+    }
+    nextId = Math.max(st.nextId || 1, ...[...photos.keys()].map(k => k + 1));
+    for(const k of Object.keys(grid)) grid[k] = photos.has(st.grid?.[k]) ? st.grid[k] : null;
+    for(const k of RIDS) if(st.report && k in st.report) report[k] = st.report[k];
+    for(const s of SLOTS) if(st.devCells && s in st.devCells) devCells[s] = st.devCells[s];
+    lblToggle.checked = !!st.lbl;
+    repToggle.checked = !!st.rep;
+    if(st.measuresOpen){ fillReportUI(); $("measures").hidden = false; }
+    renderAll();
+    if(n){
+      const d = new Date(st.savedAt);
+      const when = `${String(d.getDate()).padStart(2,"0")}/${String(d.getMonth()+1).padStart(2,"0")} às ${String(d.getHours()).padStart(2,"0")}:${String(d.getMinutes()).padStart(2,"0")}`;
+      setStatus(`Prancha restaurada (${n} foto${n > 1 ? "s" : ""}, salva em ${when}). Para outro paciente, use "Nova prancha".`, {sticky:true});
+      saveChip.hidden = false;
+      saveChip.className = "chip ok";
+      saveChip.textContent = "Prancha restaurada";
+    } else setStatus("");
+  }catch(e){
+    console.warn("Restauração indisponível:", e);
+  }finally{
+    saveReady = true;
+  }
+}
+
+async function newBoard(){
+  const hasWork = photos.size || Object.values(grid).some(v => v);
+  if(hasWork && !confirm("Começar uma nova prancha?\n\nA montagem atual e as fotos importadas serão apagadas deste dispositivo. Exporte o PNG antes, se ainda não exportou.")) return;
+  saveReady = false;
+  clearTimeout(saveTimer);
+  try{
+    await Promise.all([...pendingBlobs]);
+    await idb(["blobs","state"], tx => { tx.objectStore("blobs").clear(); tx.objectStore("state").clear(); }, "readwrite");
+  }catch(e){ console.warn("Falha ao limpar o salvamento:", e); }
+  location.reload();
+}
+
 /* ---------- Entradas globais ---------- */
+$("btnNew").addEventListener("click", newBoard);
+[lblToggle, repToggle].forEach(el => el.addEventListener("change", scheduleSave));
 $("btnImport").addEventListener("click", () => $("fileInput").click());
 $("fileInput").addEventListener("change", e => {
   handleFiles(e.target.files);
@@ -988,6 +1164,7 @@ window.addEventListener("drop", e => {
 });
 
 renderAll();
+restorePromise = restore();
 </script>
 </body>
 </html>
