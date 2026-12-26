@@ -231,7 +231,7 @@
     <li>O app detecta os olhos e recorta cada foto numa faixa alinhada e em escala uniforme (referência: distância entre os cantos externos das pálpebras).</li>
     <li>Clique em "Rascunho automático": o app estima a direção do olhar de cada foto, propõe a montagem das 9 posições, reserva a foto mais aberta para a frontal e as fotos com a cabeça claramente inclinada para as duas células de inclinação (Bielschowsky). É sempre uma sugestão — em paresias os olhos não se movem juntos, então confira cada célula.</li>
     <li>Ajuste: clique numa foto e depois na célula (ou arraste) para trocar; arraste uma célula sobre outra para permutá-las; "Inverter E↔D" troca as colunas se a sua convenção for pela direção do olhar do paciente.</li>
-    <li>Clique numa célula preenchida para ajuste fino de zoom, posição e rotação. As três células de rosto completo (frontal e as duas inclinações) mostram a foto inteira; nas de inclinação a imagem não é nivelada, para preservar a inclinação real da cabeça. Ao final, exporte a prancha em PNG.</li>
+    <li>Clique numa célula preenchida para ajuste fino de zoom, posição e rotação. As três células de rosto completo (frontal e as duas inclinações) mostram a foto inteira; nas de inclinação a imagem não é nivelada, para preservar a inclinação real da cabeça. Ao final, exporte a prancha em PNG; sem fotos de inclinação, o arquivo é recortado para mostrar só a área com fotos.</li>
     <li>O rascunho também estima medidas na foto em posição primária (fenda palpebral e DMR-1 de cada olho, assimetria vertical e uma estimativa horizontal). São estimativas fotográficas de triagem — todas editáveis, para servir de ponto de partida ao laudo, nunca substituindo o cover test.</li>
   </ol>
   Tudo é processado neste navegador: nenhuma imagem é enviada a servidores. A prancha em andamento (fotos, montagem, ajustes e medidas) é salva automaticamente só neste navegador, para não se perder ao sair da página; ela continua aqui até você clicar em "Nova prancha", que apaga tudo deste dispositivo — faça isso ao terminar cada paciente, sobretudo em aparelho compartilhado. A exportação em PNG não carrega metadados (EXIF/GPS) das fotos originais. Na primeira utilização é preciso internet apenas para baixar o modelo de detecção; se ele não carregar, o app continua funcionando em modo manual.
@@ -715,6 +715,21 @@ function drawSlotTo(ctx, slot, x, y, w, h){
   ctx.strokeRect(x+0.5, y+0.5, w-1, h-1);
 }
 
+// O que entra no PNG. Com alguma inclinação, a prancha sai completa. Sem elas, sai
+// só o retângulo ocupado: a linha de rosto fica apenas com a frontal (se houver) e a
+// grade perde as linhas/colunas externas vazias. Um vazio no meio continua visível.
+function exportArea(){
+  const has = s => !!grid[s] && photos.has(grid[s]);
+  if(FACE_SLOTS.some(s => isTilt(s) && has(s)))
+    return {faces:FACE_SLOTS, c0:0, r0:0, cols:3, rows:3};
+  const faces = FACE_SLOTS.filter(has);
+  const used = SLOTS.map((s, i) => has(s) ? i : -1).filter(i => i >= 0);
+  if(!used.length) return {faces, c0:0, r0:0, cols:0, rows:0};
+  const cs = used.map(i => i % 3), rs = used.map(i => Math.floor(i/3));
+  const c0 = Math.min(...cs), r0 = Math.min(...rs);
+  return {faces, c0, r0, cols:Math.max(...cs) - c0 + 1, rows:Math.max(...rs) - r0 + 1};
+}
+
 function exportBoard(){
   if(!Object.values(grid).some(v => v)){
     setStatus("A prancha está vazia — coloque pelo menos uma foto antes de exportar.", {warn:true});
@@ -726,13 +741,16 @@ function exportBoard(){
   const fw = cw, fh = Math.round(cw*4/3);   // mesma proporção 3:4 das células de rosto
   const lblH = withLbl ? 32 : 0;
   const rowH = ch + lblH;
-  const gridW = cw*3 + gap*2;
+  const {faces, c0, r0, cols, rows} = exportArea();
+  const spanW = n => n ? cw*n + gap*(n-1) : 0;
+  const gridW = Math.max(spanW(cols), spanW(faces.length));
   const W = m*2 + gridW;
   const headH = withRep ? 92 : 0;
   const faceY = m + headH;
-  const gridY = faceY + fh + lblH + 36;
-  const legendH = withLbl ? 44 : 0;
-  const H = gridY + rowH*3 + gap*2 + legendH + m;
+  const faceH = faces.length ? fh + lblH : 0;
+  const gridY = faceY + faceH + (faces.length && rows ? 36 : 0);
+  const legendH = withLbl && rows ? 44 : 0;
+  const H = gridY + (rows ? rowH*rows + gap*(rows-1) : 0) + legendH + m;
 
   const c = document.createElement("canvas");
   c.width = W; c.height = H;
@@ -743,7 +761,7 @@ function exportBoard(){
     ctx.fillStyle = "#22241F";
     ctx.font = "500 30px system-ui, sans-serif";
     ctx.textAlign = "left";
-    ctx.fillText("Prancha ortóptica — 9 posições do olhar", m, m + 34);
+    ctx.fillText("Prancha ortóptica — 9 posições do olhar", m, m + 34, gridW);
     ctx.fillStyle = "#6C7066";
     ctx.font = "400 22px system-ui, sans-serif";
     const d = new Date();
@@ -751,8 +769,9 @@ function exportBoard(){
     ctx.fillText(ds, m, m + 70);
   }
 
-  FACE_SLOTS.forEach((s, i) => {
-    const x = m + i*(cw + gap);
+  const faceX = m + (gridW - spanW(faces.length))/2;   // frontal sozinha: centrada sobre a grade
+  faces.forEach((s, i) => {
+    const x = faceX + i*(cw + gap);
     drawSlotTo(ctx, s, x, faceY, fw, fh);
     if(withLbl){
       ctx.fillStyle = "#5F5E5A";
@@ -763,7 +782,8 @@ function exportBoard(){
   });
 
   SLOTS.forEach((s, i) => {
-    const col = i % 3, row = Math.floor(i/3);
+    const col = i % 3 - c0, row = Math.floor(i/3) - r0;
+    if(col < 0 || col >= cols || row < 0 || row >= rows) return;
     const x = m + col*(cw + gap);
     const y = gridY + row*(rowH + gap);
     drawSlotTo(ctx, s, x, y, cw, ch);
@@ -775,11 +795,11 @@ function exportBoard(){
     }
   });
 
-  if(withLbl){
+  if(legendH){
     ctx.fillStyle = "#8A8D84";
     ctx.font = "400 19px system-ui, sans-serif";
     ctx.textAlign = "center";
-    ctx.fillText("A = alto · B = baixo · C = centro · E = esquerda · D = direita (direção do olhar do paciente)", W/2, H - m + 12);
+    ctx.fillText("A = alto · B = baixo · C = centro · E = esquerda · D = direita (direção do olhar do paciente)", W/2, H - m + 12, gridW);
   }
 
   const d = new Date();
