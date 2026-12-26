@@ -141,6 +141,7 @@
     <span id="saveChip" class="chip" hidden title="A prancha em andamento fica guardada só neste navegador"></span>
     <label class="toggle"><input type="checkbox" id="repToggle"> Cabeçalho/relatório</label>
     <label class="toggle"><input type="checkbox" id="lblToggle"> Rótulos nas fotos</label>
+    <label class="toggle" title="No PNG: marcado, as células sem foto saem como caixas cinzas; desmarcado, só branco"><input type="checkbox" id="boxToggle"> Fundo nas células vazias</label>
     <button id="btnImport" class="primary">Importar fotos</button>
     <button id="btnDraft">Rascunho automático</button>
     <button id="btnExport">Exportar prancha (PNG)</button>
@@ -231,7 +232,7 @@
     <li>O app detecta os olhos e recorta cada foto numa faixa alinhada e em escala uniforme (referência: distância entre os cantos externos das pálpebras).</li>
     <li>Clique em "Rascunho automático": o app estima a direção do olhar de cada foto, propõe a montagem das 9 posições, reserva a foto mais aberta para a frontal e as fotos com a cabeça claramente inclinada para as duas células de inclinação (Bielschowsky). É sempre uma sugestão — em paresias os olhos não se movem juntos, então confira cada célula.</li>
     <li>Ajuste: clique numa foto e depois na célula (ou arraste) para trocar; arraste uma célula sobre outra para permutá-las; "Inverter E↔D" troca as colunas se a sua convenção for pela direção do olhar do paciente.</li>
-    <li>Clique numa célula preenchida para ajuste fino de zoom, posição e rotação. As três células de rosto completo (frontal e as duas inclinações) mostram a foto inteira; nas de inclinação a imagem não é nivelada, para preservar a inclinação real da cabeça. Ao final, exporte a prancha em PNG; sem fotos de inclinação, o arquivo é recortado para mostrar só a área com fotos.</li>
+    <li>Clique numa célula preenchida para ajuste fino de zoom, posição e rotação. As três células de rosto completo (frontal e as duas inclinações) mostram a foto inteira; nas de inclinação a imagem não é nivelada, para preservar a inclinação real da cabeça. Ao final, exporte a prancha em PNG; o arquivo é recortado na área com fotos. Marque "Fundo nas células vazias" para que as posições sem foto apareçam como caixas cinzas; desmarcado, ficam em branco.</li>
     <li>O rascunho também estima medidas na foto em posição primária (fenda palpebral e DMR-1 de cada olho, assimetria vertical e uma estimativa horizontal). São estimativas fotográficas de triagem — todas editáveis, para servir de ponto de partida ao laudo, nunca substituindo o cover test.</li>
   </ol>
   Tudo é processado neste navegador: nenhuma imagem é enviada a servidores. A prancha em andamento (fotos, montagem, ajustes e medidas) é salva automaticamente só neste navegador, para não se perder ao sair da página; ela continua aqui até você clicar em "Nova prancha", que apaga tudo deste dispositivo — faça isso ao terminar cada paciente, sobretudo em aparelho compartilhado. A exportação em PNG não carrega metadados (EXIF/GPS) das fotos originais. Na primeira utilização é preciso internet apenas para baixar o modelo de detecção; se ele não carregar, o app continua funcionando em modo manual.
@@ -265,7 +266,7 @@ const thumbsEl=$("thumbs"), gridEl=$("grid"), statusEl=$("status"), detChip=$("d
   dropHint=$("dropHint"), editor=$("editor"), editorEmpty=$("editorEmpty"),
   edTitle=$("edTitle"), edCanvas=$("edCanvas"), edZoom=$("edZoom"), edRot=$("edRot"),
   edZoomV=$("edZoomV"), edRotV=$("edRotV"), boardEl=$("board"),
-  lblToggle=$("lblToggle"), repToggle=$("repToggle");
+  lblToggle=$("lblToggle"), repToggle=$("repToggle"), boxToggle=$("boxToggle");
 const edCtx = edCanvas.getContext("2d");
 
 let statusTimer = null;
@@ -715,19 +716,25 @@ function drawSlotTo(ctx, slot, x, y, w, h){
   ctx.strokeRect(x+0.5, y+0.5, w-1, h-1);
 }
 
-// O que entra no PNG. Com alguma inclinação, a prancha sai completa. Sem elas, sai
-// só o retângulo ocupado: a linha de rosto fica apenas com a frontal (se houver) e a
-// grade perde as linhas/colunas externas vazias. Um vazio no meio continua visível.
-function exportArea(){
-  const has = s => !!grid[s] && photos.has(grid[s]);
-  if(FACE_SLOTS.some(s => isTilt(s) && has(s)))
-    return {faces:FACE_SLOTS, c0:0, r0:0, cols:3, rows:3};
-  const faces = FACE_SLOTS.filter(has);
-  const used = SLOTS.map((s, i) => has(s) ? i : -1).filter(i => i >= 0);
-  if(!used.length) return {faces, c0:0, r0:0, cols:0, rows:0};
-  const cs = used.map(i => i % 3), rs = used.map(i => Math.floor(i/3));
-  const c0 = Math.min(...cs), r0 = Math.min(...rs);
-  return {faces, c0, r0, cols:Math.max(...cs) - c0 + 1, rows:Math.max(...rs) - r0 + 1};
+const hasPhoto = s => !!grid[s] && photos.has(grid[s]);
+
+// O que entra no PNG: o retângulo ocupado por fotos. "boxes" = células vazias dentro
+// dele saem como caixas cinzas; sem isso, ficam em branco.
+// - Com inclinação e boxes, a prancha sai completa (3 rostos + 9 posições).
+// - Só a frontal na linha de rosto: com boxes ela fica na sua coluna, ao lado das
+//   caixas vazias; sem boxes, centrada sobre a grade.
+function exportArea(boxes){
+  const tilt = FACE_SLOTS.some(s => isTilt(s) && hasPhoto(s));
+  if(tilt && boxes) return {faces:FACE_SLOTS, c0:0, r0:0, cols:3, rows:3};
+  const idx = list => list.map((s, i) => hasPhoto(s) ? i : -1).filter(i => i >= 0);
+  const f = idx(FACE_SLOTS), g = idx(SLOTS);
+  const rs = g.map(i => Math.floor(i/3));
+  const r0 = g.length ? Math.min(...rs) : 0, rows = g.length ? Math.max(...rs) - r0 + 1 : 0;
+  const aligned = f.length > 0 && (tilt || boxes);   // rosto e grade nas mesmas colunas
+  const cs = g.map(i => i % 3).concat(aligned ? f : []);
+  const c0 = cs.length ? Math.min(...cs) : 0, cols = cs.length ? Math.max(...cs) - c0 + 1 : 0;
+  const faces = aligned ? FACE_SLOTS.slice(c0, c0 + cols) : FACE_SLOTS.filter(hasPhoto);
+  return {faces, c0, r0, cols, rows};
 }
 
 function exportBoard(){
@@ -737,11 +744,12 @@ function exportBoard(){
   }
   const withLbl = lblToggle.checked;
   const withRep = repToggle.checked;
+  const boxes = boxToggle.checked;
   const cw = 560, ch = 255, gap = 18, m = 48;
   const fw = cw, fh = Math.round(cw*4/3);   // mesma proporção 3:4 das células de rosto
   const lblH = withLbl ? 32 : 0;
   const rowH = ch + lblH;
-  const {faces, c0, r0, cols, rows} = exportArea();
+  const {faces, c0, r0, cols, rows} = exportArea(boxes);
   const spanW = n => n ? cw*n + gap*(n-1) : 0;
   const gridW = Math.max(spanW(cols), spanW(faces.length));
   const W = m*2 + gridW;
@@ -771,6 +779,7 @@ function exportBoard(){
 
   const faceX = m + (gridW - spanW(faces.length))/2;   // frontal sozinha: centrada sobre a grade
   faces.forEach((s, i) => {
+    if(!boxes && !hasPhoto(s)) return;
     const x = faceX + i*(cw + gap);
     drawSlotTo(ctx, s, x, faceY, fw, fh);
     if(withLbl){
@@ -784,6 +793,7 @@ function exportBoard(){
   SLOTS.forEach((s, i) => {
     const col = i % 3 - c0, row = Math.floor(i/3) - r0;
     if(col < 0 || col >= cols || row < 0 || row >= rows) return;
+    if(!boxes && !hasPhoto(s)) return;
     const x = m + col*(cw + gap);
     const y = gridY + row*(rowH + gap);
     drawSlotTo(ctx, s, x, y, cw, ch);
@@ -1061,7 +1071,8 @@ function snapshot(){
       id:p.id, name:p.name, det:p.det, gaze:p.gaze || null, met:p.met || null,
       faceFrac:p.faceFrac ?? null, auto:p.auto, t:p.t, face:p.face })),
     grid:{...grid}, report:{...report}, devCells:{...devCells},
-    measuresOpen:!$("measures").hidden, lbl:lblToggle.checked, rep:repToggle.checked
+    measuresOpen:!$("measures").hidden, lbl:lblToggle.checked, rep:repToggle.checked,
+    box:boxToggle.checked
   };
 }
 
@@ -1132,6 +1143,7 @@ async function restore(){
     for(const s of SLOTS) if(st.devCells && s in st.devCells) devCells[s] = st.devCells[s];
     lblToggle.checked = !!st.lbl;
     repToggle.checked = !!st.rep;
+    boxToggle.checked = !!st.box;
     if(st.measuresOpen){ fillReportUI(); $("measures").hidden = false; }
     renderAll();
     if(n){
@@ -1163,7 +1175,7 @@ async function newBoard(){
 
 /* ---------- Entradas globais ---------- */
 $("btnNew").addEventListener("click", newBoard);
-[lblToggle, repToggle].forEach(el => el.addEventListener("change", scheduleSave));
+[lblToggle, repToggle, boxToggle].forEach(el => el.addEventListener("change", scheduleSave));
 $("btnImport").addEventListener("click", () => $("fileInput").click());
 $("fileInput").addEventListener("change", e => {
   handleFiles(e.target.files);
